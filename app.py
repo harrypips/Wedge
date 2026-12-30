@@ -55,6 +55,8 @@ class DescendingTriangleMatch:
     rally_peak_time: pd.Timestamp
     baseline: float
     rally_peak_high: float
+    rally_last_bull_close_idx: int
+    rally_last_bull_close_val: float
     rally_move_pct: float
     rally_candles: int
     rally_body_pct: float
@@ -331,21 +333,23 @@ def _find_h4_initial_rallies(
     min_rally_candles: int = 10,
     max_rally_candles: int = 40,
     min_body_pct: float = 60.0,
+    max_wick_pct: float = 30.0,
     max_post_peak_idx: int = 0,
-) -> List[Tuple[int, int, float, float, float, int, float, float]]:
+) -> List[Tuple[int, int, int, float, float, float, float, int, float, float]]:
     """
-    Finds candidate initial bullish rallies strictly on H4 candles:
+    Finds candidate initial bullish rallies strictly on H4 candles (counted from low to high):
       - Length: >= min_rally_candles (default 10) up to max_rally_candles (default 40)
       - Move from rally low to rally high >= min_rally_move_pct (default 25%)
-      - Rally body share (|close_peak - open_start| / (high_peak - low_start)) >= min_body_pct (default 60%)
-    Returns list of tuples:
-      (start_idx, peak_idx, baseline_low, peak_high, move_pct, rally_candles, body_pct, wick_pct)
+      - Rally body share >= min_body_pct (default 60%)
+      - Rally wick share <= max_wick_pct (default 30%); discards rallies with > 30% wicks
     """
     n = len(highs)
     if n < min_rally_candles + 2 or max_post_peak_idx <= min_rally_candles:
         return []
 
-    candidates: List[Tuple[int, int, float, float, float, int, float, float]] = []
+    ranges = np.maximum(highs - lows, 1e-12)
+    bodies = np.abs(closes - opens)
+    candidates: List[Tuple[int, int, int, float, float, float, float, int, float, float]] = []
 
     for peak_idx in range(max_post_peak_idx, min_rally_candles - 2, -1):
         peak_high = float(highs[peak_idx])
@@ -364,7 +368,6 @@ def _find_h4_initial_rallies(
             if peak_close <= start_open:
                 continue
 
-            # Ensure start_idx is a genuine local bottom of the initial rally
             if start_idx > 0 and base_low > float(np.min(lows[max(0, start_idx - 3) : start_idx + 1])):
                 continue
 
@@ -375,22 +378,35 @@ def _find_h4_initial_rallies(
             total_range = peak_high - base_low
             body_span = peak_close - start_open
             body_pct = (body_span / max(total_range, 1e-12)) * 100.0
-            wick_pct = max(0.0, 100.0 - body_pct)
 
-            if body_pct < min_body_pct:
+            seg_range = float(np.sum(ranges[start_idx : peak_idx + 1]))
+            seg_body = float(np.sum(bodies[start_idx : peak_idx + 1]))
+            seg_wick_pct = max(0.0, ((seg_range - seg_body) / max(seg_range, 1e-12)) * 100.0)
+            span_wick_pct = max(0.0, 100.0 - body_pct)
+            wick_pct = max(seg_wick_pct, span_wick_pct)
+
+            if body_pct < min_body_pct or wick_pct > max_wick_pct:
                 continue
+
+            bull_indices = np.where(closes[start_idx : peak_idx + 1] > opens[start_idx : peak_idx + 1])[0]
+            if len(bull_indices) == 0:
+                continue
+            last_bull_idx = int(start_idx + bull_indices[-1])
+            last_bull_close_val = float(closes[last_bull_idx])
 
             cand = (
                 start_idx,
                 peak_idx,
+                last_bull_idx,
                 base_low,
                 peak_high,
+                last_bull_close_val,
                 round(move_pct, 2),
                 int(r_len),
                 round(body_pct, 1),
                 round(wick_pct, 1),
             )
-            if best_for_peak is None or cand[4] > best_for_peak[4]:
+            if best_for_peak is None or cand[6] > best_for_peak[6]:
                 best_for_peak = cand
 
         if best_for_peak is not None:
@@ -408,6 +424,7 @@ def detect_qnt_style_wedge(
     min_rally_candles: int = 10,
     max_rally_candles: int = 40,
     min_body_pct: float = 60.0,
+    max_wick_pct: float = 30.0,
     min_retrace_candles: int = 50,
     min_r1_retrace_pct: float = 70.0,
     min_r2_retrace_pct: float = 90.0,
@@ -436,6 +453,7 @@ def detect_qnt_style_wedge(
         min_rally_candles=min_rally_candles,
         max_rally_candles=max_rally_candles,
         min_body_pct=min_body_pct,
+        max_wick_pct=max_wick_pct,
         max_post_peak_idx=max_post_peak_idx,
     )
     if not rallies:
@@ -444,8 +462,10 @@ def detect_qnt_style_wedge(
     for (
         best_start_idx,
         peak_idx,
+        last_bull_idx,
         baseline,
         peak_high,
+        last_bull_close_val,
         best_move,
         rally_candles,
         body_pct_val,
@@ -534,6 +554,8 @@ def detect_qnt_style_wedge(
             rally_peak_time=times.iloc[peak_idx],
             baseline=baseline,
             rally_peak_high=float(peak_high),
+            rally_last_bull_close_idx=int(last_bull_idx),
+            rally_last_bull_close_val=float(last_bull_close_val),
             rally_move_pct=round(float(best_move), 2),
             rally_candles=int(rally_candles),
             rally_body_pct=body_pct_val,
@@ -588,6 +610,7 @@ def plot_match_chart(df: pd.DataFrame, match: DescendingTriangleMatch) -> go.Fig
         line=dict(color="#111827", width=2.2),
     )
 
+    # 1st trendline: starts from high of initial rally
     fig.add_shape(
         type="line",
         x0=match.rally_peak_time,
@@ -595,6 +618,18 @@ def plot_match_chart(df: pd.DataFrame, match: DescendingTriangleMatch) -> go.Fig
         y0=match.rally_peak_high,
         y1=match.tl_end_value,
         line=dict(color="#2563eb", width=2.2),
+    )
+
+    # 2nd trendline: starts from close of last bullish candle in the rally
+    last_bull_time = df["open_time"].iloc[match.rally_last_bull_close_idx]
+    tl2_end_val = match.tl_end_value * (match.rally_last_bull_close_val / max(match.rally_peak_high, 1e-12))
+    fig.add_shape(
+        type="line",
+        x0=last_bull_time,
+        x1=match.last_time,
+        y0=match.rally_last_bull_close_val,
+        y1=tl2_end_val,
+        line=dict(color="#dc2626", width=2.0, dash="dash"),
     )
 
     fig.add_annotation(
@@ -646,6 +681,7 @@ def main() -> None:
         min_rally_candles = st.number_input("Min H4 Rally Candles", value=10, min_value=10, max_value=80, step=1)
         max_rally_candles = st.number_input("Max H4 Rally Candles", value=40, min_value=10, max_value=150, step=5)
         min_body_pct = st.slider("Min Rally Body %", min_value=60, max_value=95, value=60, step=5)
+        max_wick_pct = st.slider("Max Rally Wick % (Discard > 30%)", min_value=5, max_value=30, value=30, step=5)
         min_retrace_candles = st.number_input("Min 4H Candles Inside Wedge", value=50, min_value=50, max_value=300, step=5)
         min_r1_retrace_pct = st.slider("Min 1st Rally Retracement Depth (%)", min_value=50, max_value=100, value=70, step=5)
         min_r2_retrace_pct = st.slider("Min 2nd Rally Retracement Depth (%)", min_value=50, max_value=100, value=90, step=5)
@@ -687,6 +723,7 @@ def main() -> None:
                 min_rally_candles=int(min_rally_candles),
                 max_rally_candles=int(max_rally_candles),
                 min_body_pct=float(min_body_pct),
+                max_wick_pct=float(max_wick_pct),
                 min_retrace_candles=int(min_retrace_candles),
                 min_r1_retrace_pct=float(min_r1_retrace_pct),
                 min_r2_retrace_pct=float(min_r2_retrace_pct),
