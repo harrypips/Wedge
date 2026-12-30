@@ -1,16 +1,13 @@
-# Binance & Bybit Spot USDT — Vertical Rally & Descending Wedge Screener
+# Binance & Bybit Spot USDT — 4H Rally & Descending Wedge Screener (v6)
 
-A Streamlit web application that scans **deduplicated Spot USDT pairs** across **Binance** and **Bybit** (prioritizing Binance for shared pairs) on **4H**, **Daily (1D)**, and **Weekly (1W)** timeframes over the previous **500 candles**.
+Scans deduplicated Spot USDT pairs across **Binance** and **Bybit** (prioritizing Binance for shared pairs) on **4H (H4) only** (`1D` and `1W` discarded), using **Daily (1D)** candles to detect the initial vertical rally.
 
-## Pattern Rules Implemented
-1. **Vertical Bullish Rally from Bottom:** Strong upward rally (`>= 25%` move within `<= 8` candles by default) anchored at the genuine bottom of the impulse leg.
-2. **No Rally Continuation:** Rejects any setup where price closes above the rally peak during the retracement.
-3. **Flat Horizontal Baseline:** Anchored straight across from the low of the initial rally candle.
-4. **Baseline Defense:** Allows brief wicks or at most **2 consecutive candle closes** below the baseline (configurable).
-5. **Retracement Depth:** Price must pull back at least **65%** of the rally range toward the baseline.
-6. **Declining Resistance Trendline:** Anchored strictly at the **top of the rally**, sloping downward and respected by price with at least **3 touches** (peak + 2 subsequent highs).
+## Rules
+- **Timeframe:** `4h` only.
+- **Initial Rally (Daily Candles):** 5 to 15 daily candles, ≥ 70% body ratio, ≤ 30% wick ratio.
+- **2-Wave Bottoming & Wedge:** ≥ 70% 1st retracement, 2nd rally without closing above 1st peak high, ≥ 90% 2nd retracement, ≥ 50 4H candles inside the wedge, ≤ 2 consecutive closes below horizontal baseline, declining resistance line with ≥ 3 touches spaced by ≥ 10 candles.
 
-## Local Setup & Run
+## Run Locally
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
