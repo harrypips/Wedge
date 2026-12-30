@@ -262,6 +262,7 @@ def _find_declining_trendline_from_peak(
     peak_idx: int,
     touch_tol_pct: float = 0.025,
     max_close_break_pct: float = 0.02,
+    min_bars: int = 50,
 ) -> Optional[Tuple[float, float, int]]:
     """
     Constructs a declining resistance trendline anchored at (peak_idx, highs[peak_idx]).
@@ -270,7 +271,7 @@ def _find_declining_trendline_from_peak(
     n = len(highs)
     peak_val = highs[peak_idx]
     retrace_len = (n - 1) - peak_idx
-    if retrace_len < 6:
+    if retrace_len < min_bars:
         return None
 
     # Find local swing highs after peak_idx to anchor candidates
@@ -323,7 +324,7 @@ def detect_qnt_style_wedge(
     timeframe: str,
     min_rally_move_pct: float = 25.0,
     max_rally_candles: int = 8,
-    min_retrace_candles: int = 10,
+    min_retrace_candles: int = 50,
     min_retrace_depth_pct: float = 65.0,   # Price retraced at least 65% back toward the rally bottom
     max_consec_closes_below: int = 2,      # Never more than 2 consecutive closes below horizontal baseline
     min_tl_touches: int = 3,               # Peak + at least 2 subsequent touches/rejections
@@ -387,6 +388,8 @@ def detect_qnt_style_wedge(
         retrace_closes = closes[peak_idx + 1 :]
         retrace_lows = lows[peak_idx + 1 :]
         retrace_len = len(retrace_closes)
+        if retrace_len < min_retrace_candles:
+            continue
 
         # Rule: Price must NOT close more than `max_consec_closes_below` consecutive candles below baseline
         below_mask = retrace_closes < baseline
@@ -408,6 +411,7 @@ def detect_qnt_style_wedge(
             closes=closes,
             peak_idx=peak_idx,
             touch_tol_pct=touch_tol_pct,
+            min_bars=min_retrace_candles,
         )
         if tl is None:
             continue
@@ -529,7 +533,7 @@ def main() -> None:
         st.header("Rally & Wedge Rules")
         min_rally_move_pct = st.number_input("Min Vertical Rally Move %", value=25.0, min_value=5.0, max_value=500.0, step=5.0)
         max_rally_candles = st.number_input("Max Candles in Vertical Rally", value=8, min_value=1, max_value=20, step=1)
-        min_retrace_candles = st.number_input("Min Retracement Candles", value=10, min_value=5, max_value=200, step=1)
+        min_retrace_candles = st.number_input("Min Candles Inside Wedge", value=50, min_value=50, max_value=300, step=5)
         min_retrace_depth_pct = st.slider("Min Retrace Depth toward Baseline (%)", min_value=40, max_value=100, value=65, step=5)
         max_consec_below = st.number_input("Max Consecutive Closes Below Baseline", value=2, min_value=0, max_value=5, step=1)
         min_tl_touches = st.number_input("Min Declining Line Touches (incl. Peak)", value=3, min_value=2, max_value=10, step=1)
