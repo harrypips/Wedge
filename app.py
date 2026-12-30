@@ -272,9 +272,12 @@ def _find_declining_trendline_from_peak(
     touch_tol_pct: float = 0.025,
     max_close_break_pct: float = 0.02,
     min_bars: int = 50,
+    min_touch_spacing: int = 10,
 ) -> Optional[Tuple[float, float, int]]:
     """
     Constructs a declining resistance trendline anchored at (peak_idx, highs[peak_idx]).
+    A new distinct touch is only counted if at least `min_touch_spacing` (default 10)
+    candles have elapsed since the previous counted touch (otherwise it is treated as the same touch).
     Returns (slope_per_bar, line_end_value, touch_count) if price respects the line.
     """
     n = len(highs)
@@ -283,16 +286,16 @@ def _find_declining_trendline_from_peak(
     if retrace_len < min_bars:
         return None
 
-    # Find local swing highs after peak_idx to anchor candidates
+    # Find local swing highs after peak_idx (at least `min_touch_spacing` candles after the 1st touch / peak)
     candidates: List[int] = []
-    for j in range(peak_idx + 2, n - 1):
+    for j in range(peak_idx + min_touch_spacing, n - 1):
         if highs[j] >= highs[j - 1] and highs[j] >= highs[j + 1]:
             if highs[j] < peak_val:
                 candidates.append(j)
 
-    # Fallback if fewer than 1 swing high: use bar highs below peak_val
+    # Fallback if fewer than 1 swing high: use bar highs below peak_val at least `min_touch_spacing` away
     if not candidates:
-        candidates = [j for j in range(peak_idx + 3, n - 1) if highs[j] < peak_val]
+        candidates = [j for j in range(peak_idx + min_touch_spacing, n - 1) if highs[j] < peak_val]
 
     best: Optional[Tuple[int, float, float]] = None  # (touches, slope, end_val)
     for j in candidates:
@@ -309,14 +312,21 @@ def _find_declining_trendline_from_peak(
         if np.any(sub_closes > line_vals * (1.0 + max_close_break_pct)):
             continue
 
-        # Count touches (candles whose high comes within touch_tol_pct of the line)
+        # Count distinct touches: peak (index 0) is the 1st touch.
+        # Any subsequent candle within `touch_tol_pct` only counts as a NEW touch if
+        # at least `min_touch_spacing` candles have passed since the last counted touch.
         dist_ratio = np.abs(sub_highs - line_vals) / np.maximum(line_vals, 1e-12)
-        touches = int(np.sum((dist_ratio <= touch_tol_pct) & (np.arange(len(sub_highs)) > 0)))
-        if touches < 1:
+        total_touches = 1
+        last_touch_rel = 0
+        for rel_i in range(1, len(sub_highs)):
+            if dist_ratio[rel_i] <= touch_tol_pct:
+                if (rel_i - last_touch_rel) >= min_touch_spacing:
+                    total_touches += 1
+                    last_touch_rel = rel_i
+
+        if total_touches < 2:
             continue
 
-        # Total touches including the anchor peak
-        total_touches = touches + 1
         end_val = float(line_vals[-1])
         if best is None or total_touches > best[0]:
             best = (total_touches, float(slope), end_val)
@@ -340,6 +350,7 @@ def detect_qnt_style_wedge(
     max_consec_closes_below: int = 2,      # Never more than 2 consecutive closes below horizontal baseline
     min_tl_touches: int = 3,               # Peak + at least 2 subsequent touches/rejections
     touch_tol_pct: float = 0.03,
+    min_touch_spacing: int = 10,           # Min candles between consecutive distinct touches
 ) -> Optional[DescendingTriangleMatch]:
     """
     Detects a Vertical Rally (2-wave bottoming) & Descending Wedge:
@@ -460,6 +471,7 @@ def detect_qnt_style_wedge(
             peak_idx=peak_idx,
             touch_tol_pct=touch_tol_pct,
             min_bars=min_retrace_candles,
+            min_touch_spacing=min_touch_spacing,
         )
         if tl is None:
             continue
@@ -597,6 +609,7 @@ def main() -> None:
         min_r2_retrace_pct = st.slider("Min 2nd Rally Retracement Depth (%)", min_value=50, max_value=100, value=90, step=5)
         max_consec_below = st.number_input("Max Consecutive Closes Below Baseline", value=2, min_value=0, max_value=5, step=1)
         min_tl_touches = st.number_input("Min Declining Line Touches (incl. Peak)", value=3, min_value=2, max_value=10, step=1)
+        min_touch_spacing = st.number_input("Min Candles Between Touches", value=10, min_value=1, max_value=100, step=1)
         touch_tol_pct = st.number_input("Trendline Touch Tolerance (%)", value=3.0, min_value=0.5, max_value=10.0, step=0.5) / 100.0
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
@@ -641,6 +654,7 @@ def main() -> None:
                 max_consec_closes_below=int(max_consec_below),
                 min_tl_touches=int(min_tl_touches),
                 touch_tol_pct=float(touch_tol_pct),
+                min_touch_spacing=int(min_touch_spacing),
             )
             return sym, exch, tf, df, res
 
