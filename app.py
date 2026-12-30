@@ -38,12 +38,6 @@ BYBIT_INTERVAL_MAP = {
     "1w": "W",
 }
 
-TIMEFRAME_DURATION = {
-    "4h": pd.Timedelta(hours=4),
-    "1d": pd.Timedelta(days=1),
-    "1w": pd.Timedelta(days=7),
-}
-
 FALLBACK_USDT_SYMBOLS = [
     "BTCUSDT", "ETHUSDT", "BNBUSDT", "SOLUSDT", "XRPUSDT",
     "ADAUSDT", "DOGEUSDT", "AVAXUSDT", "LINKUSDT", "DOTUSDT",
@@ -51,28 +45,28 @@ FALLBACK_USDT_SYMBOLS = [
 
 
 @dataclass
-class ScanMatch:
+class DescendingTriangleMatch:
     symbol: str
     exchange: str
     timeframe: str
-    mode: str
-    impulse_idx: int
-    impulse_time: pd.Timestamp
-    impulse_open: float
-    impulse_high: float
-    impulse_low: float
-    impulse_close: float
-    baseline: float
-    move_pct: float
-    body_pct: float
-    metric_count: int
-    upper_rejections: int
-    wick_sweeps: int
+    rally_start_idx: int
+    rally_peak_idx: int
+    rally_start_time: pd.Timestamp
+    rally_peak_time: pd.Timestamp
+    baseline: float            # Straight horizontal support line at the bottom of the initial rally
+    rally_peak_high: float     # Top of the rally where the declining trendline starts
+    rally_move_pct: float
+    rally_candles: int
+    retrace_candles: int
+    retrace_low: float
+    retrace_depth_pct: float   # How close price retraced back to the baseline (100% = touched baseline)
+    max_consec_closes_below: int
+    total_closes_below: int
+    tl_slope_per_bar: float    # Declining resistance trendline slope (price per bar)
+    tl_end_value: float        # Current value of the declining resistance trendline at the latest candle
+    tl_touches: int            # Number of swing highs/candles respecting the declining line
     last_time: pd.Timestamp
     last_close: float
-    high_slope: float
-    low_slope: float
-    is_under_process: bool
 
 
 def _request_json(urls: List[str], path: str, params: Optional[dict] = None, timeout: int = 20):
@@ -249,229 +243,208 @@ def fetch_klines(symbol: str, exchange: str, interval: str, limit: int = 500) ->
     return fetch_binance_klines(symbol, interval, limit=limit)
 
 
-def _normalized_slope(values: np.ndarray) -> float:
-    n = len(values)
-    if n < 3:
-        return 0.0
-    x = np.arange(n, dtype=float)
-    slope, _ = np.polyfit(x, values, 1)
-    mean_val = float(np.mean(values))
-    return float(slope / mean_val) if mean_val > 0 else 0.0
-
-
-def _swing_slope(series: pd.Series, order: int = 2, kind: str = "high") -> float:
-    vals = series.astype(float).to_numpy()
-    n = len(vals)
-    if n < (2 * order + 2):
-        return _normalized_slope(vals)
-    idx_pts: List[int] = []
-    for i in range(order, n - order):
-        win = vals[i - order : i + order + 1]
-        if kind == "high" and vals[i] == np.max(win):
-            idx_pts.append(i)
-        elif kind == "low" and vals[i] == np.min(win):
-            idx_pts.append(i)
-    if len(idx_pts) < 2:
-        return _normalized_slope(vals)
-    x = np.asarray(idx_pts, dtype=float)
-    y = vals[idx_pts]
-    slope, _ = np.polyfit(x, y, 1)
-    mean_y = float(np.mean(y))
-    return float(slope / mean_y) if mean_y > 0 else 0.0
-
-
-def _count_upper_rejections(
-    highs: np.ndarray,
-    opens: np.ndarray,
-    closes: np.ndarray,
-    order: int = 1,
-    min_upper_wick_ratio: float = 0.25,
-) -> Tuple[int, np.ndarray, np.ndarray]:
-    n = len(highs)
-    if n == 0:
-        return 0, np.array([], dtype=float), np.array([], dtype=float)
-    pivots: List[int] = []
-    if n >= (2 * order + 1):
-        for j in range(order, n - order):
-            win = highs[j - order : j + order + 1]
-            if highs[j] == np.max(win):
-                body_top = max(opens[j], closes[j])
-                upper_wick = max(0.0, highs[j] - body_top)
-                rng = max(1e-12, highs[j] - min(opens[j], closes[j]))
-                if (upper_wick / rng) >= min_upper_wick_ratio or closes[j] < opens[j]:
-                    pivots.append(j)
-    if len(pivots) < 2:
-        wicks = [
-            j
-            for j in range(n)
-            if (highs[j] - max(opens[j], closes[j])) >= min_upper_wick_ratio * max(1e-12, highs[j] - opens[j])
-        ]
-        if len(wicks) > len(pivots):
-            pivots = wicks
-    if not pivots:
-        return 0, np.array([], dtype=float), np.array([], dtype=float)
-    idx_arr = np.asarray(pivots, dtype=float)
-    return len(pivots), idx_arr, highs[pivots]
-
-
-def detect_active_inside_range(
-    df: pd.DataFrame,
-    symbol: str,
-    exchange: str,
-    timeframe: str,
-    min_body_pct: float = 60.0,
-    min_move_pct: float = 7.0,
-    max_move_pct: float = 40.0,
-    min_inside_candles: int = 8,
-) -> Optional[ScanMatch]:
-    n = len(df)
-    if n < min_inside_candles + 2:
-        return None
-
-    for i in range(n - min_inside_candles - 1, -1, -1):
-        row = df.iloc[i]
-        o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
-        if c <= o or h <= l or o <= 0:
-            continue
-        body_pct = ((c - o) / (h - l)) * 100.0
-        move_pct = ((c - o) / o) * 100.0
-        if body_pct < min_body_pct or not (min_move_pct <= move_pct <= max_move_pct):
-            continue
-
-        after = df.iloc[i + 1 :]
-        if len(after) < min_inside_candles:
-            continue
-        closes = after["close"]
-        if (closes > h).any() or (closes < l).any():
-            continue
-
-        wick_sweeps = int(((after["low"] < l) & (after["close"] >= l)).sum())
-        upper_rej, _, _ = _count_upper_rejections(
-            after["high"].to_numpy(), after["open"].to_numpy(), after["close"].to_numpy()
-        )
-        return ScanMatch(
-            symbol=symbol,
-            exchange=exchange,
-            timeframe=timeframe,
-            mode="Inside Range",
-            impulse_idx=i,
-            impulse_time=row["open_time"],
-            impulse_open=o,
-            impulse_high=h,
-            impulse_low=l,
-            impulse_close=c,
-            baseline=l,
-            move_pct=round(move_pct, 2),
-            body_pct=round(body_pct, 2),
-            metric_count=int(len(after)),
-            upper_rejections=upper_rej,
-            wick_sweeps=wick_sweeps,
-            last_time=df.iloc[-1]["open_time"],
-            last_close=float(df.iloc[-1]["close"]),
-            high_slope=0.0,
-            low_slope=0.0,
-            is_under_process=True,
-        )
-    return None
-
-
-def detect_impulse_wedge(
-    df: pd.DataFrame,
-    symbol: str,
-    exchange: str,
-    timeframe: str,
-    min_body_pct: float = 60.0,
-    min_move_pct: float = 7.0,
-    max_move_pct: Optional[float] = 40.0,
-    min_wedge_candles: int = 6,
-    min_upper_rejections: int = 2,
-    baseline_type: str = "low",
-    allow_wick_sweeps: bool = True,
-    require_falling_wedge: bool = True,
-    require_under_process: bool = True,
-) -> Optional[ScanMatch]:
-    n = len(df)
-    if n < min_wedge_candles + 2:
-        return None
-
-    duration = TIMEFRAME_DURATION[timeframe]
-    for i in range(n - min_wedge_candles - 1, -1, -1):
-        row = df.iloc[i]
-        o, h, l, c = float(row["open"]), float(row["high"]), float(row["low"]), float(row["close"])
-        if c <= o or h <= l or o <= 0:
-            continue
-        body_pct = ((c - o) / (h - l)) * 100.0
-        move_pct = ((c - o) / o) * 100.0
-        if body_pct < min_body_pct or move_pct < min_move_pct:
-            continue
-        if max_move_pct is not None and move_pct > max_move_pct:
-            continue
-
-        baseline = l if baseline_type == "low" else o
-        impulse_end = row["open_time"] + duration
-        wedge_df = df[(df["open_time"] >= impulse_end) & (df.index > i)]
-        if len(wedge_df) < min_wedge_candles:
-            continue
-
-        is_under_process = bool(wedge_df.index[-1] == (n - 1))
-        if require_under_process and not is_under_process:
-            continue
-
-        if (wedge_df["close"] < baseline).any():
-            continue
-
-        wick_sweeps = int(((wedge_df["low"] < baseline) & (wedge_df["close"] >= baseline)).sum())
-        if not allow_wick_sweeps and wick_sweeps > 0:
-            continue
-
-        upper_rej, rej_x, rej_y = _count_upper_rejections(
-            wedge_df["high"].to_numpy(),
-            wedge_df["open"].to_numpy(),
-            wedge_df["close"].to_numpy(),
-        )
-        if upper_rej < min_upper_rejections:
-            continue
-
-        if len(rej_x) >= 2:
-            mean_y = float(np.mean(rej_y))
-            slope_r, _ = np.polyfit(rej_x, rej_y, 1)
-            high_slope = float(slope_r / mean_y) if mean_y > 0 else 0.0
+def _max_consecutive_true(mask: np.ndarray) -> int:
+    max_run = 0
+    current = 0
+    for val in mask:
+        if val:
+            current += 1
+            if current > max_run:
+                max_run = current
         else:
-            high_slope = _swing_slope(wedge_df["high"], order=2, kind="high")
+            current = 0
+    return max_run
 
-        low_slope = _swing_slope(wedge_df["low"], order=2, kind="low")
-        is_falling_wedge = (high_slope < 0.0) and (high_slope < low_slope)
-        if require_falling_wedge and not is_falling_wedge:
+
+def _find_declining_trendline_from_peak(
+    highs: np.ndarray,
+    closes: np.ndarray,
+    peak_idx: int,
+    touch_tol_pct: float = 0.025,
+    max_close_break_pct: float = 0.02,
+) -> Optional[Tuple[float, float, int]]:
+    """
+    Constructs a declining resistance trendline anchored at (peak_idx, highs[peak_idx]).
+    Returns (slope_per_bar, line_end_value, touch_count) if price respects the line.
+    """
+    n = len(highs)
+    peak_val = highs[peak_idx]
+    retrace_len = (n - 1) - peak_idx
+    if retrace_len < 6:
+        return None
+
+    # Find local swing highs after peak_idx to anchor candidates
+    candidates: List[int] = []
+    for j in range(peak_idx + 2, n - 1):
+        if highs[j] >= highs[j - 1] and highs[j] >= highs[j + 1]:
+            if highs[j] < peak_val:
+                candidates.append(j)
+
+    # Fallback if fewer than 1 swing high: use bar highs below peak_val
+    if not candidates:
+        candidates = [j for j in range(peak_idx + 3, n - 1) if highs[j] < peak_val]
+
+    best: Optional[Tuple[int, float, float]] = None  # (touches, slope, end_val)
+    for j in candidates:
+        slope = (highs[j] - peak_val) / float(j - peak_idx)
+        if slope >= 0.0:
             continue
 
-        return ScanMatch(
+        x_rel = np.arange(0, n - peak_idx, dtype=float)
+        line_vals = peak_val + slope * x_rel
+        sub_closes = closes[peak_idx:]
+        sub_highs = highs[peak_idx:]
+
+        # Price must respect the declining line (no significant closes above it)
+        if np.any(sub_closes > line_vals * (1.0 + max_close_break_pct)):
+            continue
+
+        # Count touches (candles whose high comes within touch_tol_pct of the line)
+        dist_ratio = np.abs(sub_highs - line_vals) / np.maximum(line_vals, 1e-12)
+        touches = int(np.sum((dist_ratio <= touch_tol_pct) & (np.arange(len(sub_highs)) > 0)))
+        if touches < 1:
+            continue
+
+        # Total touches including the anchor peak
+        total_touches = touches + 1
+        end_val = float(line_vals[-1])
+        if best is None or total_touches > best[0]:
+            best = (total_touches, float(slope), end_val)
+
+    if best is None:
+        return None
+    return best[1], best[2], best[0]
+
+
+def detect_qnt_style_wedge(
+    df: pd.DataFrame,
+    symbol: str,
+    exchange: str,
+    timeframe: str,
+    min_rally_move_pct: float = 25.0,
+    max_rally_candles: int = 8,
+    min_retrace_candles: int = 10,
+    min_retrace_depth_pct: float = 65.0,   # Price retraced at least 65% back toward the rally bottom
+    max_consec_closes_below: int = 2,      # Never more than 2 consecutive closes below horizontal baseline
+    min_tl_touches: int = 3,               # Peak + at least 2 subsequent touches/rejections
+    touch_tol_pct: float = 0.03,
+) -> Optional[DescendingTriangleMatch]:
+    """
+    Detects a QNTUSDT-style vertical rally -> retracement to horizontal baseline -> descending wedge/triangle:
+      1. Strong vertical bullish rally starting from the bottom (<= max_rally_candles, gain >= min_rally_move_pct).
+      2. Straight horizontal baseline = low of the initial rally candle (bottom of the impulse).
+      3. Price must NOT continue the rally above the peak (peak remains the highest high of the pattern).
+      4. Price retraces back down near the initial baseline (>= min_retrace_depth_pct of the rally).
+      5. At most `max_consec_closes_below` (default 2) consecutive candles close below the horizontal baseline.
+      6. A declining resistance trendline anchored strictly at the rally peak caps price action
+         with at least `min_tl_touches` touches (including the peak).
+    """
+    n = len(df)
+    if n < min_retrace_candles + max_rally_candles + 2:
+        return None
+
+    opens = df["open"].to_numpy(dtype=float)
+    highs = df["high"].to_numpy(dtype=float)
+    lows = df["low"].to_numpy(dtype=float)
+    closes = df["close"].to_numpy(dtype=float)
+    times = df["open_time"]
+
+    # Search from most recent viable peak backwards
+    for peak_idx in range(n - min_retrace_candles - 1, max_rally_candles, -1):
+        peak_high = highs[peak_idx]
+
+        # Rule: Rally must NOT continue after peak_idx (no subsequent close above peak_high)
+        if np.any(closes[peak_idx + 1 :] > peak_high):
+            continue
+
+        # Search for the bottom/start of the vertical rally within `max_rally_candles` prior to peak_idx
+        best_start_idx: Optional[int] = None
+        best_move = 0.0
+        for r_len in range(1, max_rally_candles + 1):
+            start_idx = peak_idx - r_len + 1
+            if start_idx < 0:
+                continue
+            base_low = lows[start_idx]
+            if base_low <= 0:
+                continue
+            move_pct = ((peak_high - base_low) / base_low) * 100.0
+            if move_pct >= min_rally_move_pct and move_pct > best_move:
+                # Ensure start_idx is a genuine local bottom of this impulse leg
+                if start_idx == 0 or base_low <= np.min(lows[max(0, start_idx - 3) : start_idx + 1]):
+                    # Ensure the leg is net bullish and vertical
+                    if closes[peak_idx] > opens[start_idx]:
+                        best_move = move_pct
+                        best_start_idx = start_idx
+
+        if best_start_idx is None:
+            continue
+
+        baseline = float(lows[best_start_idx])
+        rally_range = peak_high - baseline
+        if rally_range <= 0:
+            continue
+
+        retrace_closes = closes[peak_idx + 1 :]
+        retrace_lows = lows[peak_idx + 1 :]
+        retrace_len = len(retrace_closes)
+
+        # Rule: Price must NOT close more than `max_consec_closes_below` consecutive candles below baseline
+        below_mask = retrace_closes < baseline
+        max_consec = _max_consecutive_true(below_mask)
+        if max_consec > max_consec_closes_below:
+            continue
+
+        total_below = int(np.sum(below_mask))
+
+        # Rule: Price must retrace nearly equal to the base of the starting impulse
+        retrace_min_low = float(np.min(retrace_lows))
+        retrace_depth_pct = ((peak_high - retrace_min_low) / rally_range) * 100.0
+        if retrace_depth_pct < min_retrace_depth_pct:
+            continue
+
+        # Rule: Declining trendline anchored strictly at the top of the rally (peak_idx, peak_high)
+        tl = _find_declining_trendline_from_peak(
+            highs=highs,
+            closes=closes,
+            peak_idx=peak_idx,
+            touch_tol_pct=touch_tol_pct,
+        )
+        if tl is None:
+            continue
+
+        slope_per_bar, tl_end_val, tl_touches = tl
+        if tl_touches < min_tl_touches:
+            continue
+
+        return DescendingTriangleMatch(
             symbol=symbol,
             exchange=exchange,
             timeframe=timeframe,
-            mode="Impulse + Wedge",
-            impulse_idx=i,
-            impulse_time=row["open_time"],
-            impulse_open=o,
-            impulse_high=h,
-            impulse_low=l,
-            impulse_close=c,
+            rally_start_idx=best_start_idx,
+            rally_peak_idx=peak_idx,
+            rally_start_time=times.iloc[best_start_idx],
+            rally_peak_time=times.iloc[peak_idx],
             baseline=baseline,
-            move_pct=round(move_pct, 2),
-            body_pct=round(body_pct, 2),
-            metric_count=int(len(wedge_df)),
-            upper_rejections=upper_rej,
-            wick_sweeps=wick_sweeps,
-            last_time=df.iloc[-1]["open_time"],
-            last_close=float(df.iloc[-1]["close"]),
-            high_slope=round(high_slope, 6),
-            low_slope=round(low_slope, 6),
-            is_under_process=is_under_process,
+            rally_peak_high=float(peak_high),
+            rally_move_pct=round(float(best_move), 2),
+            rally_candles=int(peak_idx - best_start_idx + 1),
+            retrace_candles=int(retrace_len),
+            retrace_low=retrace_min_low,
+            retrace_depth_pct=round(float(retrace_depth_pct), 1),
+            max_consec_closes_below=int(max_consec),
+            total_closes_below=total_below,
+            tl_slope_per_bar=float(slope_per_bar),
+            tl_end_value=float(tl_end_val),
+            tl_touches=int(tl_touches),
+            last_time=times.iloc[-1],
+            last_close=float(closes[-1]),
         )
+
     return None
 
 
-def plot_match_chart(df: pd.DataFrame, match: ScanMatch) -> go.Figure:
-    start_idx = max(0, match.impulse_idx - 10)
+def plot_match_chart(df: pd.DataFrame, match: DescendingTriangleMatch) -> go.Figure:
+    start_idx = max(0, match.rally_start_idx - 12)
     sub = df.iloc[start_idx:].copy()
 
     fig = go.Figure(
@@ -487,83 +460,90 @@ def plot_match_chart(df: pd.DataFrame, match: ScanMatch) -> go.Figure:
         ]
     )
 
-    fig.add_hline(
-        y=match.baseline,
-        line_dash="dash",
-        line_color="#10b981",
-        annotation_text=f"Baseline: {match.baseline:.6g}",
-        annotation_position="bottom right",
+    # Straight horizontal baseline from bottom of initial rally to latest candle
+    fig.add_shape(
+        type="line",
+        x0=match.rally_start_time,
+        x1=match.last_time,
+        y0=match.baseline,
+        y1=match.baseline,
+        line=dict(color="#111827", width=2.2),
     )
 
-    if match.mode == "Inside Range":
-        fig.add_shape(
-            type="rect",
-            x0=match.impulse_time,
-            x1=match.last_time,
-            y0=match.impulse_low,
-            y1=match.impulse_high,
-            fillcolor="rgba(16, 185, 129, 0.14)",
-            line=dict(color="rgba(16, 185, 129, 0.85)", width=1.5),
-        )
+    # Declining resistance trendline starting from the top of the rally
+    fig.add_shape(
+        type="line",
+        x0=match.rally_peak_time,
+        x1=match.last_time,
+        y0=match.rally_peak_high,
+        y1=match.tl_end_value,
+        line=dict(color="#2563eb", width=2.2),
+    )
+
+    # Highlight the bottom of the initial rally
+    fig.add_annotation(
+        x=match.rally_start_time,
+        y=match.baseline,
+        text="Rally Bottom (Baseline)",
+        showarrow=True,
+        arrowhead=2,
+        yshift=-22,
+        font=dict(size=11, color="#111827"),
+    )
 
     fig.update_layout(
         title=(
             f"{match.symbol} ({match.exchange}) — {match.timeframe.upper()} | "
-            f"{match.mode} | Date: {match.impulse_time.strftime('%Y-%m-%d')} | "
-            f"Numbers: {match.metric_count}"
+            f"Rally: +{match.rally_move_pct}% ({match.rally_candles}c) | "
+            f"Retrace Depth: {match.retrace_depth_pct}% | "
+            f"TL Touches: {match.tl_touches} | "
+            f"Max Consec Closes < Baseline: {match.max_consec_closes_below}"
         ),
         xaxis_rangeslider_visible=False,
-        height=520,
-        template="plotly_dark",
+        height=540,
+        template="plotly_white",
     )
     return fig
 
 
 def main() -> None:
     st.set_page_config(
-        page_title="Binance & Bybit Spot USDT — 4H / 1D / 1W Screener",
+        page_title="Binance & Bybit — Vertical Rally & Descending Wedge Screener",
         layout="wide",
     )
-    st.title("Binance & Bybit Spot USDT — 4H / Daily / Weekly Screener")
+    st.title("Binance & Bybit Spot USDT — Vertical Rally & Descending Wedge Screener")
     st.caption(
-        "Scans deduplicated Spot USDT pairs across Binance and Bybit (shared pairs read from Binance only) "
-        "on 4H, Daily (1D), and Weekly (1W) over the previous 500 candles."
+        "Scans Spot USDT pairs on **Binance** and **Bybit** (shared pairs from Binance only) on **4H, 1D, and 1W**. "
+        "Matches vertical bullish rallies from their bottom that retrace back toward a flat horizontal baseline "
+        "(<= 2 consecutive closes below) under a declining resistance trendline starting from the rally peak."
     )
 
     with st.sidebar:
         st.header("Scan Settings")
         timeframes = st.multiselect("Timeframes", ["4h", "1d", "1w"], default=["4h", "1d", "1w"])
-        mode = st.selectbox("Pattern Mode", ["Impulse + Wedge", "Inside Range"])
         candle_limit = st.slider("Lookback Candles", min_value=100, max_value=500, value=500, step=50)
-        max_symbols = st.slider("Max Pairs to Scan (0 = All)", min_value=0, max_value=1000, value=150, step=25)
+        max_symbols = st.slider("Max Pairs to Scan (0 = All)", min_value=0, max_value=1000, value=200, step=25)
         workers = st.slider("Concurrent Workers", min_value=2, max_value=16, value=8)
 
         st.divider()
-        st.header("Impulse Rules")
-        min_body_pct = st.number_input("Min Body % of (High-Low)", value=60.0, min_value=10.0, max_value=100.0, step=5.0)
-        min_move_pct = st.number_input("Min Bullish Move %", value=7.0, min_value=1.0, max_value=200.0, step=1.0)
-        use_max_move = st.checkbox("Cap Max Bullish Move %", value=True)
-        max_move_pct = st.number_input("Max Bullish Move %", value=40.0, min_value=5.0, max_value=1000.0, step=5.0)
-
-        if mode == "Inside Range":
-            min_inside = st.number_input("Min Candles Inside Range", value=8, min_value=1, max_value=100, step=1)
-        else:
-            min_wedge_candles = st.number_input("Min Wedge Candles", value=6, min_value=3, max_value=100, step=1)
-            min_upper_rej = st.number_input("Min Upper Rejections", value=2, min_value=1, max_value=20, step=1)
-            baseline_type = st.selectbox("Baseline", ["low", "open"], index=0)
-            allow_wick_sweeps = st.checkbox("Allow Wick Sweeps Below Baseline", value=True)
-            require_falling_wedge = st.checkbox("Require Falling Wedge Slope", value=True)
-            require_under_process = st.checkbox("Under-Process Setups Only", value=True)
+        st.header("Rally & Wedge Rules")
+        min_rally_move_pct = st.number_input("Min Vertical Rally Move %", value=25.0, min_value=5.0, max_value=500.0, step=5.0)
+        max_rally_candles = st.number_input("Max Candles in Vertical Rally", value=8, min_value=1, max_value=20, step=1)
+        min_retrace_candles = st.number_input("Min Retracement Candles", value=10, min_value=5, max_value=200, step=1)
+        min_retrace_depth_pct = st.slider("Min Retrace Depth toward Baseline (%)", min_value=40, max_value=100, value=65, step=5)
+        max_consec_below = st.number_input("Max Consecutive Closes Below Baseline", value=2, min_value=0, max_value=5, step=1)
+        min_tl_touches = st.number_input("Min Declining Line Touches (incl. Peak)", value=3, min_value=2, max_value=10, step=1)
+        touch_tol_pct = st.number_input("Trendline Touch Tolerance (%)", value=3.0, min_value=0.5, max_value=10.0, step=0.5) / 100.0
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
 
     if not timeframes:
-        st.warning("Select at least one timeframe (4h, 1d, or 1w).")
+        st.warning("Please select at least one timeframe (4h, 1d, or 1w).")
         return
 
-    if "scan_matches" not in st.session_state:
-        st.session_state["scan_matches"] = []
-        st.session_state["klines_cache"] = {}
+    if "wedge_matches" not in st.session_state:
+        st.session_state["wedge_matches"] = []
+        st.session_state["wedge_cache"] = {}
 
     if run_scan:
         with st.spinner("Loading deduplicated Spot USDT pairs from Binance & Bybit..."):
@@ -575,7 +555,7 @@ def main() -> None:
         total = len(tasks)
         progress = st.progress(0.0, text=f"Scanning 0/{total} tasks...")
 
-        matches: List[ScanMatch] = []
+        matches: List[DescendingTriangleMatch] = []
         cache: Dict[Tuple[str, str, str], pd.DataFrame] = {}
         done = 0
 
@@ -583,34 +563,19 @@ def main() -> None:
             df = fetch_klines(sym, exch, tf, limit=candle_limit)
             if df.empty:
                 return sym, exch, tf, df, None
-            cap = float(max_move_pct) if use_max_move else None
-            if mode == "Inside Range":
-                res = detect_active_inside_range(
-                    df=df,
-                    symbol=sym,
-                    exchange=exch,
-                    timeframe=tf,
-                    min_body_pct=float(min_body_pct),
-                    min_move_pct=float(min_move_pct),
-                    max_move_pct=cap if cap is not None else 1000.0,
-                    min_inside_candles=int(min_inside),
-                )
-            else:
-                res = detect_impulse_wedge(
-                    df=df,
-                    symbol=sym,
-                    exchange=exch,
-                    timeframe=tf,
-                    min_body_pct=float(min_body_pct),
-                    min_move_pct=float(min_move_pct),
-                    max_move_pct=cap,
-                    min_wedge_candles=int(min_wedge_candles),
-                    min_upper_rejections=int(min_upper_rej),
-                    baseline_type=baseline_type,
-                    allow_wick_sweeps=bool(allow_wick_sweeps),
-                    require_falling_wedge=bool(require_falling_wedge),
-                    require_under_process=bool(require_under_process),
-                )
+            res = detect_qnt_style_wedge(
+                df=df,
+                symbol=sym,
+                exchange=exch,
+                timeframe=tf,
+                min_rally_move_pct=float(min_rally_move_pct),
+                max_rally_candles=int(max_rally_candles),
+                min_retrace_candles=int(min_retrace_candles),
+                min_retrace_depth_pct=float(min_retrace_depth_pct),
+                max_consec_closes_below=int(max_consec_below),
+                min_tl_touches=int(min_tl_touches),
+                touch_tol_pct=float(touch_tol_pct),
+            )
             return sym, exch, tf, df, res
 
         with ThreadPoolExecutor(max_workers=workers) as pool:
@@ -626,26 +591,28 @@ def main() -> None:
                     pass
                 progress.progress(done / max(total, 1), text=f"Scanning {done}/{total} | Matches: {len(matches)}")
 
-        matches.sort(key=lambda m: (m.timeframe, -m.metric_count, m.symbol))
-        st.session_state["scan_matches"] = matches
-        st.session_state["klines_cache"] = cache
+        matches.sort(key=lambda m: (m.timeframe, -m.tl_touches, -m.retrace_depth_pct))
+        st.session_state["wedge_matches"] = matches
+        st.session_state["wedge_cache"] = cache
 
-    matches = st.session_state["scan_matches"]
-    cache = st.session_state["klines_cache"]
+    matches = st.session_state["wedge_matches"]
+    cache = st.session_state["wedge_cache"]
 
     if not matches:
-        st.info("No matching setups found yet. Click **Run Screener** to scan.")
+        st.info("No matching descending wedge patterns found yet. Click **Run Screener** to scan.")
         return
 
     rows = [
         {
             "Sr.no.": idx + 1,
             "Pair": f"{m.symbol} ({m.timeframe.upper()} | {m.exchange})",
-            "Numbers": m.metric_count,
-            "Date": m.impulse_time.strftime("%Y-%m-%d"),
-            "Upper Rejections": m.upper_rejections,
-            "Wick Sweeps": m.wick_sweeps,
-            "Move %": m.move_pct,
+            "Rally Start Date": m.rally_start_time.strftime("%Y-%m-%d"),
+            "Rally Peak Date": m.rally_peak_time.strftime("%Y-%m-%d"),
+            "Rally %": m.rally_move_pct,
+            "Retrace Candles": m.retrace_candles,
+            "Retrace Depth %": m.retrace_depth_pct,
+            "TL Touches": m.tl_touches,
+            "Max Consec < Base": m.max_consec_closes_below,
         }
         for idx, m in enumerate(matches)
     ]
@@ -659,16 +626,16 @@ def main() -> None:
     st.download_button(
         "Download CSV",
         data=df_out.to_csv(index=False).encode("utf-8"),
-        file_name="binance_bybit_4h_1d_1w_screener.csv",
+        file_name="binance_bybit_rally_descending_wedge.csv",
         mime="text/csv",
     )
 
-    st.subheader("Chart Inspector")
+    st.subheader("Pattern Chart Inspector")
     labels = [
-        f"{m.symbol} | {m.timeframe.upper()} | {m.exchange} | {m.impulse_time.strftime('%Y-%m-%d')} | Numbers: {m.metric_count}"
+        f"{m.symbol} | {m.timeframe.upper()} | {m.exchange} | Peak: {m.rally_peak_time.strftime('%Y-%m-%d')} | Touches: {m.tl_touches}"
         for m in matches
     ]
-    sel = st.selectbox("Select pair", range(len(labels)), format_func=lambda i: labels[i])
+    sel = st.selectbox("Select pair to inspect", range(len(labels)), format_func=lambda i: labels[i])
     chosen = matches[sel]
     df_sel = cache.get((chosen.symbol, chosen.exchange, chosen.timeframe))
     if df_sel is not None and not df_sel.empty:
