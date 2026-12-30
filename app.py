@@ -54,12 +54,21 @@ class DescendingTriangleMatch:
     rally_start_time: pd.Timestamp
     rally_peak_time: pd.Timestamp
     baseline: float            # Straight horizontal support line at the bottom of the initial rally
-    rally_peak_high: float     # Top of the rally where the declining trendline starts
+    rally_peak_high: float     # Top of the 1st rally where the declining trendline starts
     rally_move_pct: float
     rally_candles: int
+    r1_retrace_idx: int
+    r1_retrace_time: pd.Timestamp
+    r1_retrace_low: float
+    r1_retrace_depth_pct: float
+    r2_peak_idx: int
+    r2_peak_time: pd.Timestamp
+    r2_peak_high: float
+    r2_retrace_low: float
+    r2_retrace_depth_pct: float
     retrace_candles: int
     retrace_low: float
-    retrace_depth_pct: float   # How close price retraced back to the baseline (100% = touched baseline)
+    retrace_depth_pct: float   # Retrace depth of 1st rally
     max_consec_closes_below: int
     total_closes_below: int
     tl_slope_per_bar: float    # Declining resistance trendline slope (price per bar)
@@ -323,25 +332,30 @@ def detect_qnt_style_wedge(
     exchange: str,
     timeframe: str,
     min_rally_move_pct: float = 25.0,
-    max_rally_candles: int = 8,
-    min_retrace_candles: int = 50,
-    min_retrace_depth_pct: float = 65.0,   # Price retraced at least 65% back toward the rally bottom
+    min_rally_candles: int = 10,           # Bullish impulsive wave starts with min of 10 candles
+    max_rally_candles: int = 40,           # Upper bound on initial bullish wave duration
+    min_retrace_candles: int = 50,         # Min candles inside the wedge
+    min_r1_retrace_pct: float = 70.0,      # 1st retracement falls to at least 70% of initial rally
+    min_r2_retrace_pct: float = 90.0,      # After 2nd rally (no close above 1st high), falls back to >= 90% of 2nd rally
     max_consec_closes_below: int = 2,      # Never more than 2 consecutive closes below horizontal baseline
     min_tl_touches: int = 3,               # Peak + at least 2 subsequent touches/rejections
     touch_tol_pct: float = 0.03,
 ) -> Optional[DescendingTriangleMatch]:
     """
-    Detects a QNTUSDT-style vertical rally -> retracement to horizontal baseline -> descending wedge/triangle:
-      1. Strong vertical bullish rally starting from the bottom (<= max_rally_candles, gain >= min_rally_move_pct).
+    Detects a Vertical Rally (2-wave bottoming) & Descending Wedge:
+      1. Bullish impulsive wave (1st rally) starts from a local bottom with at least `min_rally_candles` (10)
+         and gain >= `min_rally_move_pct`.
       2. Straight horizontal baseline = low of the initial rally candle (bottom of the impulse).
-      3. Price must NOT continue the rally above the peak (peak remains the highest high of the pattern).
-      4. Price retraces back down near the initial baseline (>= min_retrace_depth_pct of the rally).
-      5. At most `max_consec_closes_below` (default 2) consecutive candles close below the horizontal baseline.
-      6. A declining resistance trendline anchored strictly at the rally peak caps price action
-         with at least `min_tl_touches` touches (including the peak).
+      3. Price must NOT continue the rally above the 1st peak (no close above 1st rally high).
+      4. After 1st peak, price retraces down to at least `min_r1_retrace_pct` (70%) of the 1st rally.
+      5. Price then rallies upward (2nd rally) without closing above the 1st rally's high.
+      6. Price then falls back to at least `min_r2_retrace_pct` (90%) of the 2nd rally.
+      7. At least `min_retrace_candles` (50) candles inside the wedge, and at most `max_consec_closes_below` (2)
+         consecutive closes below the horizontal baseline.
+      8. Declining resistance trendline anchored at the 1st rally peak with >= `min_tl_touches` touches.
     """
     n = len(df)
-    if n < min_retrace_candles + max_rally_candles + 2:
+    if n < min_retrace_candles + min_rally_candles + 2:
         return None
 
     opens = df["open"].to_numpy(dtype=float)
@@ -350,29 +364,27 @@ def detect_qnt_style_wedge(
     closes = df["close"].to_numpy(dtype=float)
     times = df["open_time"]
 
-    # Search from most recent viable peak backwards
-    for peak_idx in range(n - min_retrace_candles - 1, max_rally_candles, -1):
+    # Search from most recent viable 1st rally peak backwards
+    for peak_idx in range(n - min_retrace_candles - 1, min_rally_candles - 1, -1):
         peak_high = highs[peak_idx]
 
-        # Rule: Rally must NOT continue after peak_idx (no subsequent close above peak_high)
+        # Rule: Rally must NOT continue above 1st peak high
         if np.any(closes[peak_idx + 1 :] > peak_high):
             continue
 
-        # Search for the bottom/start of the vertical rally within `max_rally_candles` prior to peak_idx
+        # Rule 1: 1st bullish impulsive wave with min_rally_candles <= length <= max_rally_candles
         best_start_idx: Optional[int] = None
         best_move = 0.0
-        for r_len in range(1, max_rally_candles + 1):
+        for r_len in range(min_rally_candles, max_rally_candles + 1):
             start_idx = peak_idx - r_len + 1
             if start_idx < 0:
-                continue
+                break
             base_low = lows[start_idx]
             if base_low <= 0:
                 continue
             move_pct = ((peak_high - base_low) / base_low) * 100.0
             if move_pct >= min_rally_move_pct and move_pct > best_move:
-                # Ensure start_idx is a genuine local bottom of this impulse leg
                 if start_idx == 0 or base_low <= np.min(lows[max(0, start_idx - 3) : start_idx + 1]):
-                    # Ensure the leg is net bullish and vertical
                     if closes[peak_idx] > opens[start_idx]:
                         best_move = move_pct
                         best_start_idx = start_idx
@@ -391,7 +403,7 @@ def detect_qnt_style_wedge(
         if retrace_len < min_retrace_candles:
             continue
 
-        # Rule: Price must NOT close more than `max_consec_closes_below` consecutive candles below baseline
+        # Rule: At most `max_consec_closes_below` consecutive closes below horizontal baseline
         below_mask = retrace_closes < baseline
         max_consec = _max_consecutive_true(below_mask)
         if max_consec > max_consec_closes_below:
@@ -399,13 +411,49 @@ def detect_qnt_style_wedge(
 
         total_below = int(np.sum(below_mask))
 
-        # Rule: Price must retrace nearly equal to the base of the starting impulse
-        retrace_min_low = float(np.min(retrace_lows))
-        retrace_depth_pct = ((peak_high - retrace_min_low) / rally_range) * 100.0
-        if retrace_depth_pct < min_retrace_depth_pct:
+        # Rule 4: Find 1st retracement low that falls to at least `min_r1_retrace_pct` (70%) of 1st rally
+        r1_target_price = peak_high - (min_r1_retrace_pct / 100.0) * rally_range
+        qualifying_r1 = np.where(lows[peak_idx + 1 : n - 2] <= r1_target_price)[0]
+        if len(qualifying_r1) == 0:
             continue
 
-        # Rule: Declining trendline anchored strictly at the top of the rally (peak_idx, peak_high)
+        # Take the deepest low among the first segment of the 1st pullback
+        r1_rel = int(qualifying_r1[0])
+        # Scan forward up to find local trough of this 1st retracement while leaving room for 2nd rally + fall
+        r1_low_idx = peak_idx + 1 + r1_rel
+        r1_low = float(lows[r1_low_idx])
+        for k in range(r1_low_idx + 1, min(n - 2, r1_low_idx + 15)):
+            if lows[k] <= r1_low:
+                r1_low = float(lows[k])
+                r1_low_idx = k
+
+        r1_depth_pct = ((peak_high - r1_low) / rally_range) * 100.0
+        if r1_depth_pct < min_r1_retrace_pct:
+            continue
+
+        # Rule 5: 2nd upward rally after r1_low_idx (does not close above peak_high)
+        if r1_low_idx + 2 >= n:
+            continue
+        r2_search_highs = highs[r1_low_idx + 1 : n - 1]
+        if len(r2_search_highs) == 0:
+            continue
+        r2_peak_rel = int(np.argmax(r2_search_highs))
+        r2_peak_idx = r1_low_idx + 1 + r2_peak_rel
+        r2_peak_high = float(highs[r2_peak_idx])
+        r2_range = r2_peak_high - r1_low
+        if r2_range <= 0 or r2_peak_high <= r1_low:
+            continue
+
+        # Rule 6: Price falls back after 2nd rally to at least `min_r2_retrace_pct` (90%) of 2nd rally
+        r2_after_lows = lows[r2_peak_idx + 1 :]
+        if len(r2_after_lows) == 0:
+            continue
+        r2_retrace_low = float(np.min(r2_after_lows))
+        r2_depth_pct = ((r2_peak_high - r2_retrace_low) / r2_range) * 100.0
+        if r2_depth_pct < min_r2_retrace_pct:
+            continue
+
+        # Rule 8: Declining trendline anchored strictly at the top of the 1st rally (peak_idx, peak_high)
         tl = _find_declining_trendline_from_peak(
             highs=highs,
             closes=closes,
@@ -420,6 +468,7 @@ def detect_qnt_style_wedge(
         if tl_touches < min_tl_touches:
             continue
 
+        retrace_min_low = float(np.min(retrace_lows))
         return DescendingTriangleMatch(
             symbol=symbol,
             exchange=exchange,
@@ -432,9 +481,18 @@ def detect_qnt_style_wedge(
             rally_peak_high=float(peak_high),
             rally_move_pct=round(float(best_move), 2),
             rally_candles=int(peak_idx - best_start_idx + 1),
+            r1_retrace_idx=r1_low_idx,
+            r1_retrace_time=times.iloc[r1_low_idx],
+            r1_retrace_low=r1_low,
+            r1_retrace_depth_pct=round(float(r1_depth_pct), 1),
+            r2_peak_idx=r2_peak_idx,
+            r2_peak_time=times.iloc[r2_peak_idx],
+            r2_peak_high=r2_peak_high,
+            r2_retrace_low=r2_retrace_low,
+            r2_retrace_depth_pct=round(float(r2_depth_pct), 1),
             retrace_candles=int(retrace_len),
             retrace_low=retrace_min_low,
-            retrace_depth_pct=round(float(retrace_depth_pct), 1),
+            retrace_depth_pct=round(float(r1_depth_pct), 1),
             max_consec_closes_below=int(max_consec),
             total_closes_below=total_below,
             tl_slope_per_bar=float(slope_per_bar),
@@ -532,9 +590,11 @@ def main() -> None:
         st.divider()
         st.header("Rally & Wedge Rules")
         min_rally_move_pct = st.number_input("Min Vertical Rally Move %", value=25.0, min_value=5.0, max_value=500.0, step=5.0)
-        max_rally_candles = st.number_input("Max Candles in Vertical Rally", value=8, min_value=1, max_value=20, step=1)
+        min_rally_candles = st.number_input("Min Candles in 1st Impulsive Wave", value=10, min_value=10, max_value=100, step=1)
+        max_rally_candles = st.number_input("Max Candles in 1st Impulsive Wave", value=40, min_value=10, max_value=150, step=5)
         min_retrace_candles = st.number_input("Min Candles Inside Wedge", value=50, min_value=50, max_value=300, step=5)
-        min_retrace_depth_pct = st.slider("Min Retrace Depth toward Baseline (%)", min_value=40, max_value=100, value=65, step=5)
+        min_r1_retrace_pct = st.slider("Min 1st Rally Retracement Depth (%)", min_value=50, max_value=100, value=70, step=5)
+        min_r2_retrace_pct = st.slider("Min 2nd Rally Retracement Depth (%)", min_value=50, max_value=100, value=90, step=5)
         max_consec_below = st.number_input("Max Consecutive Closes Below Baseline", value=2, min_value=0, max_value=5, step=1)
         min_tl_touches = st.number_input("Min Declining Line Touches (incl. Peak)", value=3, min_value=2, max_value=10, step=1)
         touch_tol_pct = st.number_input("Trendline Touch Tolerance (%)", value=3.0, min_value=0.5, max_value=10.0, step=0.5) / 100.0
@@ -573,9 +633,11 @@ def main() -> None:
                 exchange=exch,
                 timeframe=tf,
                 min_rally_move_pct=float(min_rally_move_pct),
+                min_rally_candles=int(min_rally_candles),
                 max_rally_candles=int(max_rally_candles),
                 min_retrace_candles=int(min_retrace_candles),
-                min_retrace_depth_pct=float(min_retrace_depth_pct),
+                min_r1_retrace_pct=float(min_r1_retrace_pct),
+                min_r2_retrace_pct=float(min_r2_retrace_pct),
                 max_consec_closes_below=int(max_consec_below),
                 min_tl_touches=int(min_tl_touches),
                 touch_tol_pct=float(touch_tol_pct),
@@ -614,7 +676,8 @@ def main() -> None:
             "Rally Peak Date": m.rally_peak_time.strftime("%Y-%m-%d"),
             "Rally %": m.rally_move_pct,
             "Retrace Candles": m.retrace_candles,
-            "Retrace Depth %": m.retrace_depth_pct,
+            "1st Retrace %": m.r1_retrace_depth_pct,
+            "2nd Retrace %": m.r2_retrace_depth_pct,
             "TL Touches": m.tl_touches,
             "Max Consec < Base": m.max_consec_closes_below,
         }
