@@ -341,6 +341,21 @@ def _find_declining_trendline_from_peak(
     return best[1], best[2], best[0]
 
 
+def _max_consecutive_green(opens: np.ndarray, closes: np.ndarray, start_idx: int, end_idx: int) -> int:
+    if end_idx < start_idx:
+        return 0
+    best = 0
+    cur = 0
+    for i in range(start_idx, end_idx + 1):
+        if closes[i] > opens[i]:
+            cur += 1
+            if cur > best:
+                best = cur
+        else:
+            cur = 0
+    return best
+
+
 def detect_bos_rally_range_match(
     df: pd.DataFrame,
     symbol: str,
@@ -356,6 +371,7 @@ def detect_bos_rally_range_match(
     min_touch_spacing: int = 20,
     touch_tol_pct: float = 0.03,
     max_post_bos_ext_pct: float = 15.0,
+    min_rally_green_candles: int = 3,
 ) -> Optional[BosRallyMatch]:
     """
     BOS + Rally + Range Retest Screener (no consecutive green-candle requirement):
@@ -372,6 +388,7 @@ def detect_bos_rally_range_match(
     if n < bos_lookback + min_candles_after_bos + 2:
         return None
 
+    opens = df["open"].to_numpy(dtype=float)
     highs = df["high"].to_numpy(dtype=float)
     lows = df["low"].to_numpy(dtype=float)
     closes = df["close"].to_numpy(dtype=float)
@@ -413,6 +430,9 @@ def detect_bos_rally_range_match(
 
         rally_candles = rally_peak_idx - rally_low_idx + 1
         if rally_candles < min_rally_candles or rally_candles > max_rally_candles:
+            continue
+
+        if _max_consecutive_green(opens, closes, rally_low_idx, rally_peak_idx) < min_rally_green_candles:
             continue
 
         if rally_low <= 0 or rally_high <= rally_low:
@@ -582,6 +602,7 @@ def main() -> None:
         min_rally_gain_pct = st.number_input("Min Initial Rally Gain %", value=20.0, min_value=1.0, max_value=500.0, step=2.5)
         min_rally_candles = st.number_input("Min Initial Rally Candles", value=40, min_value=5, max_value=200, step=5)
         max_rally_candles = st.number_input("Max Initial Rally Candles", value=100, min_value=10, max_value=300, step=5)
+        min_rally_green_candles = st.number_input("Min Consecutive Green Candles in Rally", value=3, min_value=1, max_value=20, step=1)
         min_tl_touches = st.number_input("Min Trendline Touches (incl. High)", value=3, min_value=2, max_value=10, step=1)
         min_touch_spacing = st.number_input("Min Candles Between Touches", value=20, min_value=5, max_value=100, step=1)
         touch_tol_pct = st.number_input("Trendline Touch Tolerance (%)", value=3.0, min_value=0.5, max_value=10.0, step=0.5) / 100.0
@@ -629,6 +650,7 @@ def main() -> None:
                 min_touch_spacing=int(min_touch_spacing),
                 touch_tol_pct=float(touch_tol_pct),
                 max_post_bos_ext_pct=float(max_post_bos_ext_pct),
+                min_rally_green_candles=int(min_rally_green_candles),
             )
             return sym, exch, tf, df, res
 
