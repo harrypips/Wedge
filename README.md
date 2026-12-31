@@ -1,12 +1,18 @@
-# Binance & Bybit Spot USDT — BOS & Rally Range Screener (v11)
+# Binance & Bybit Spot USDT — BOS, Rally & Trendline Screener (v12)
 
 Scans deduplicated Spot USDT pairs on **Binance** and **Bybit** (prioritizing Binance for shared pairs) across **1H (`1h`), 2H (`2h`), 4H (`4h`), and 1D (`1d`)**.
 
 ## Rules
-1. **No Consecutive Green-Candle Filter:** Initial rally can form in any candle sequence.
-2. **Break of Structure (BOS):** A candle must **close above** the highest high of the previous **200 candles** (configurable).
-3. **Post-BOS History:** At least **300 candles** must have formed after the BOS/rally (configurable).
-4. **Rally Range Proximity:** Current close must be within **10%** of the initial rally's `[rally_low, rally_high]` range (configurable).
+1. **Break of Structure (BOS):** Candle closes above the highest high of the prior **200 candles**.
+2. **Initial Rally:**
+   - **Min gain:** `20%`
+   - **Min candles:** `40`
+   - **Max candles:** `100`
+3. **Declining Trendline from Rally High:**
+   - Starts at the **high of the initial rally**.
+   - **At least 3 touches** total (including the rally high).
+   - Each touch is counted only if **at least 20 candles** have passed since the previous touch.
+4. **Post-BOS History & Proximity:** **≥ 300 candles** formed since BOS, with current price within **±10%** of the initial rally range.
 
 ## Run Locally
 ```bash

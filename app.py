@@ -58,8 +58,14 @@ class BosRallyMatch:
     bos_close: float
     rally_low: float
     rally_high: float
+    rally_candles: int
     rally_gain_pct: float
+    rally_peak_idx: int
+    rally_peak_time: pd.Timestamp
     candles_since_bos: int
+    tl_slope_per_bar: float
+    tl_end_value: float
+    tl_touches: int
     range_band_low: float
     range_band_high: float
     distance_to_range_pct: float
@@ -277,6 +283,64 @@ def fetch_klines(symbol: str, exchange: str, interval: str, limit: int = 800) ->
     return fetch_binance_klines(symbol, interval, limit=limit)
 
 
+def _find_declining_trendline_from_peak(
+    highs: np.ndarray,
+    closes: np.ndarray,
+    peak_idx: int,
+    touch_tol_pct: float = 0.03,
+    max_close_break_pct: float = 0.02,
+    min_touches: int = 3,
+    min_touch_spacing: int = 20,
+) -> Optional[Tuple[float, float, int]]:
+    """
+    Draws a declining trendline starting from the high of the initial rally (`peak_idx`).
+    Requires at least `min_touches` (3) touches, where each subsequent touch is at least
+    `min_touch_spacing` (20) candles after the previous touch.
+    """
+    n = len(highs)
+    peak_val = float(highs[peak_idx])
+    if (n - 1 - peak_idx) < (min_touch_spacing * (min_touches - 1)):
+        return None
+
+    candidates: List[int] = []
+    for j in range(peak_idx + min_touch_spacing, n - 1):
+        if highs[j] >= highs[j - 1] and highs[j] >= highs[j + 1] and highs[j] < peak_val:
+            candidates.append(j)
+    if not candidates:
+        candidates = [j for j in range(peak_idx + min_touch_spacing, n - 1) if highs[j] < peak_val]
+
+    best: Optional[Tuple[int, float, float]] = None
+    for j in candidates:
+        slope = (float(highs[j]) - peak_val) / float(j - peak_idx)
+        if slope >= 0.0:
+            continue
+
+        x_rel = np.arange(0, n - peak_idx, dtype=float)
+        line_vals = peak_val + slope * x_rel
+        sub_closes = closes[peak_idx:]
+        sub_highs = highs[peak_idx:]
+
+        if np.any(sub_closes > line_vals * (1.0 + max_close_break_pct)):
+            continue
+
+        dist_ratio = np.abs(sub_highs - line_vals) / np.maximum(line_vals, 1e-12)
+        total_touches = 1
+        last_touch_rel = 0
+        for rel_i in range(1, len(sub_highs)):
+            if dist_ratio[rel_i] <= touch_tol_pct and (rel_i - last_touch_rel) >= min_touch_spacing:
+                total_touches += 1
+                last_touch_rel = rel_i
+
+        if total_touches >= min_touches:
+            end_val = float(line_vals[-1])
+            if best is None or total_touches > best[0]:
+                best = (total_touches, float(slope), end_val)
+
+    if best is None:
+        return None
+    return best[1], best[2], best[0]
+
+
 def detect_bos_rally_range_match(
     df: pd.DataFrame,
     symbol: str,
@@ -285,7 +349,12 @@ def detect_bos_rally_range_match(
     bos_lookback: int = 200,
     min_candles_after_bos: int = 300,
     range_proximity_pct: float = 10.0,
-    min_rally_gain_pct: float = 5.0,
+    min_rally_gain_pct: float = 20.0,
+    min_rally_candles: int = 40,
+    max_rally_candles: int = 100,
+    min_tl_touches: int = 3,
+    min_touch_spacing: int = 20,
+    touch_tol_pct: float = 0.03,
 ) -> Optional[BosRallyMatch]:
     """
     BOS + Rally + Range Retest Screener (no consecutive green-candle requirement):
@@ -323,15 +392,40 @@ def detect_bos_rally_range_match(
             continue
 
         # Rally low from the trough preceding BOS, rally high up to post-BOS peak
-        rally_low = float(np.min(lows[prev_high_idx : bos_idx + 1]))
-        post_end = min(n, bos_idx + max(15, min_candles_after_bos // 4))
-        rally_high = float(np.max(highs[bos_idx:post_end]))
+        low_seg = lows[prev_high_idx : bos_idx + 1]
+        rally_low_idx = prev_high_idx + int(np.argmin(low_seg))
+        rally_low = float(lows[rally_low_idx])
+
+        post_end = min(n, rally_low_idx + max_rally_candles + 1)
+        if post_end <= bos_idx:
+            continue
+        high_seg = highs[bos_idx:post_end]
+        rally_peak_idx = bos_idx + int(np.argmax(high_seg))
+        rally_high = float(highs[rally_peak_idx])
+
+        rally_candles = rally_peak_idx - rally_low_idx + 1
+        if rally_candles < min_rally_candles or rally_candles > max_rally_candles:
+            continue
+
         if rally_low <= 0 or rally_high <= rally_low:
             continue
 
         rally_gain_pct = ((rally_high - rally_low) / rally_low) * 100.0
         if rally_gain_pct < min_rally_gain_pct:
             continue
+
+        # Trendline starting from rally peak high: >=3 touches, >=20 candles spacing
+        tl = _find_declining_trendline_from_peak(
+            highs=highs,
+            closes=closes,
+            peak_idx=rally_peak_idx,
+            touch_tol_pct=touch_tol_pct,
+            min_touches=min_tl_touches,
+            min_touch_spacing=min_touch_spacing,
+        )
+        if tl is None:
+            continue
+        slope_per_bar, tl_end_val, tl_touches = tl
 
         rally_range = rally_high - rally_low
         margin = rally_range * (range_proximity_pct / 100.0)
@@ -358,8 +452,14 @@ def detect_bos_rally_range_match(
                 bos_close=bos_close,
                 rally_low=rally_low,
                 rally_high=rally_high,
+                rally_candles=int(rally_candles),
                 rally_gain_pct=round(rally_gain_pct, 2),
+                rally_peak_idx=int(rally_peak_idx),
+                rally_peak_time=times.iloc[rally_peak_idx],
                 candles_since_bos=int((n - 1) - bos_idx),
+                tl_slope_per_bar=float(slope_per_bar),
+                tl_end_value=float(tl_end_val),
+                tl_touches=int(tl_touches),
                 range_band_low=band_low,
                 range_band_high=band_high,
                 distance_to_range_pct=round(dist_pct, 2),
@@ -413,6 +513,16 @@ def plot_match_chart(df: pd.DataFrame, match: BosRallyMatch) -> go.Figure:
         line_width=0,
     )
 
+    # Declining trendline starting from the high of the initial rally
+    fig.add_shape(
+        type="line",
+        x0=match.rally_peak_time,
+        x1=match.last_time,
+        y0=match.rally_high,
+        y1=match.tl_end_value,
+        line=dict(color="#dc2626", width=2.2),
+    )
+
     fig.add_annotation(
         x=match.bos_time,
         y=match.bos_close,
@@ -460,7 +570,12 @@ def main() -> None:
         bos_lookback = st.number_input("Previous High Lookback (BOS)", value=200, min_value=20, max_value=500, step=10)
         min_candles_after_bos = st.number_input("Min Candles Formed Since BOS", value=300, min_value=10, max_value=1000, step=25)
         range_proximity_pct = st.slider("Range Proximity Band (%)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
-        min_rally_gain_pct = st.number_input("Min Initial Rally Gain %", value=5.0, min_value=0.0, max_value=500.0, step=2.5)
+        min_rally_gain_pct = st.number_input("Min Initial Rally Gain %", value=20.0, min_value=1.0, max_value=500.0, step=2.5)
+        min_rally_candles = st.number_input("Min Initial Rally Candles", value=40, min_value=5, max_value=200, step=5)
+        max_rally_candles = st.number_input("Max Initial Rally Candles", value=100, min_value=10, max_value=300, step=5)
+        min_tl_touches = st.number_input("Min Trendline Touches (incl. High)", value=3, min_value=2, max_value=10, step=1)
+        min_touch_spacing = st.number_input("Min Candles Between Touches", value=20, min_value=5, max_value=100, step=1)
+        touch_tol_pct = st.number_input("Trendline Touch Tolerance (%)", value=3.0, min_value=0.5, max_value=10.0, step=0.5) / 100.0
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
 
@@ -499,6 +614,11 @@ def main() -> None:
                 min_candles_after_bos=int(min_candles_after_bos),
                 range_proximity_pct=float(range_proximity_pct),
                 min_rally_gain_pct=float(min_rally_gain_pct),
+                min_rally_candles=int(min_rally_candles),
+                max_rally_candles=int(max_rally_candles),
+                min_tl_touches=int(min_tl_touches),
+                min_touch_spacing=int(min_touch_spacing),
+                touch_tol_pct=float(touch_tol_pct),
             )
             return sym, exch, tf, df, res
 
@@ -535,7 +655,9 @@ def main() -> None:
             "BOS Close": m.bos_close,
             "Rally Low": m.rally_low,
             "Rally High": m.rally_high,
+            "Rally Candles": m.rally_candles,
             "Rally Gain %": m.rally_gain_pct,
+            "TL Touches": m.tl_touches,
             "Bars Since BOS": m.candles_since_bos,
             "Dist to Range %": m.distance_to_range_pct,
             "Last Close": m.last_close,
