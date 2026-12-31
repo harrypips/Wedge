@@ -199,15 +199,15 @@ def fetch_klines(symbol: str, exchange: str, limit: int) -> pd.DataFrame:
 @dataclass
 class Settings:
     min_high_age: int = 200          # H1 candles between previous high and breakout
-    impulse_gain_pct: float = 15.0   # gain that created the previous high...
+    impulse_gain_pct: float = 5.0   # gain that created the previous high...
     impulse_min_bars: int = 5        # ...within 5 to 40 candles before it
     impulse_max_bars: int = 40
     max_ext_pct: float = 15.0        # max close above the previous high
     min_daily_run: int = 3           # consecutive higher daily closes
-    base_zone_pct: float = 10.0      # current price in bottom X% of rally range
+    base_zone_pct: float = 30.0      # current price in bottom X% of rally range
     min_touches: int = 3             # includes the rally high
     touch_spacing: int = 15
-    touch_tol_pct: float = 1.0
+    touch_tol_pct: float = 2.0
     last_touch_max_age: int = 20     # last touch within this many latest candles
     pivot_bars: int = 3              # candles each side of a swing high
 
@@ -378,7 +378,7 @@ def plot_match_chart(df: pd.DataFrame, m: Match) -> go.Figure:
                                 (m.rally_low, m.base_idx, "#16a34a", "Rally low")):
         fig.add_trace(go.Scatter(x=[t.iloc[x0], t.iloc[-1]], y=[y, y], mode="lines",
                                  line=dict(color=color, dash="dash"), name=label))
-    zone_top = m.rally_low + (m.rally_high - m.rally_low) * st.session_state.get("zone", 10.0) / 100
+    zone_top = m.rally_low + (m.rally_high - m.rally_low) * st.session_state.get("zone", 30.0) / 100
     fig.add_hrect(y0=m.rally_low, y1=zone_top, fillcolor="rgba(34,197,94,0.18)", line_width=0)
     end_val = m.rally_high + m.slope * (len(df) - 1 - m.peak_idx)
     fig.add_trace(go.Scatter(x=[t.iloc[m.peak_idx], t.iloc[-1]], y=[m.rally_high, end_val],
