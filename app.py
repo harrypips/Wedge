@@ -208,6 +208,7 @@ class Settings:
     min_touches: int = 3             # includes the rally high
     touch_spacing: int = 15
     touch_tol_pct: float = 1.0
+    last_touch_max_age: int = 20     # last touch within this many latest candles
     pivot_bars: int = 3              # candles each side of a swing high
 
 
@@ -306,6 +307,10 @@ def find_trendline(highs, closes, peak: int, s: Settings) -> Optional[Tuple[floa
             value = line[j - peak]
             if j - touches[-1] >= s.touch_spacing and value > 0 and abs(highs[j] / value - 1) <= tol:
                 touches.append(j)
+            elif len(touches) > 1 and j - touches[-2] >= s.touch_spacing and abs(highs[j] / value - 1) <= tol:
+                touches[-1] = j  # prefer the more recent touch
+        if n - 1 - touches[-1] > s.last_touch_max_age:
+            continue
         if len(touches) >= s.min_touches and (best is None or len(touches) > len(best[1])):
             best = (float(slope), touches)
     return best
@@ -404,6 +409,7 @@ def main() -> None:
             min_touches=int(st.number_input("Min trendline touches", 2, 10, d.min_touches)),
             touch_spacing=int(st.number_input("Min candles between touches", 5, 100, d.touch_spacing)),
             touch_tol_pct=st.number_input("Touch tolerance (%)", 0.2, 5.0, d.touch_tol_pct, 0.1),
+            last_touch_max_age=int(st.number_input("Last touch within (candles)", 5, 200, d.last_touch_max_age)),
         )
         run = st.button("Run Screener", type="primary", use_container_width=True)
 
