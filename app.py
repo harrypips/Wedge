@@ -60,6 +60,7 @@ class RallyConsolidationMatch:
     rally_body_pct: float
     last_candle_wick_pct: float
     post_rally_candles: int
+    price_pos_pct: float
     last_time: pd.Timestamp
     last_close: float
 
@@ -285,6 +286,9 @@ def detect_consecutive_green_rally(
     min_gain_pct: float = 15.0,
     max_last_candle_wick_pct: float = 60.0,
     min_post_rally_candles: int = 10,
+    bottom_lookback: int = 10,
+    min_price_zone_pct: float = 2.0,
+    max_price_zone_pct: float = 40.0,
 ) -> Optional[RallyConsolidationMatch]:
     """
     Screens a pair on `timeframe` (8h, 1d, or 1w):
@@ -364,9 +368,32 @@ def detect_consecutive_green_rally(
         if last_c_wick_pct > max_last_candle_wick_pct:
             continue
 
+        # New Rule 1: Rally must start from the bottom (local low over prior `bottom_lookback` candles)
+        if run_start > 0:
+            lb_start = max(0, run_start - bottom_lookback)
+            if first_low > float(np.min(lows[lb_start : run_start + 1])):
+                continue
+
+        # New Rule 2: Rally must NOT be so small that it sits within a previous huge bearish candle
+        if run_start > 0:
+            prev_lookback = max(0, run_start - 3)
+            bearish_prev_highs = [
+                float(highs[k])
+                for k in range(prev_lookback, run_start)
+                if closes[k] < opens[k]
+            ]
+            if bearish_prev_highs and last_high <= max(bearish_prev_highs):
+                continue
+
         # Rule 4b: After initial rally stops, NO candle may close above rally_high or below rally_low
         post_closes = closes[run_end + 1 :]
         if np.any(post_closes > last_high) or np.any(post_closes < first_low):
+            continue
+
+        # New Rule 3: Current price near base of initial rally (e.g. 2% to 40% of rally range -> 10.2 to 14 on 10->20)
+        last_close_val = float(closes[-1])
+        price_pos_pct = ((last_close_val - first_low) / rally_range) * 100.0
+        if price_pos_pct < min_price_zone_pct or price_pos_pct > max_price_zone_pct:
             continue
 
         return RallyConsolidationMatch(
@@ -384,8 +411,9 @@ def detect_consecutive_green_rally(
             rally_body_pct=round(float(body_pct), 1),
             last_candle_wick_pct=round(float(last_c_wick_pct), 1),
             post_rally_candles=int(post_count),
+            price_pos_pct=round(float(price_pos_pct), 1),
             last_time=times.iloc[-1],
-            last_close=float(closes[-1]),
+            last_close=last_close_val,
         )
 
     return None
@@ -424,6 +452,17 @@ def plot_match_chart(df: pd.DataFrame, match: RallyConsolidationMatch) -> go.Fig
         y0=match.rally_high,
         y1=match.rally_high,
         line=dict(color="#2563eb", width=2.0),
+    )
+
+    # Highlight target base buy zone (2% to 40% of initial rally)
+    zone_low = match.rally_low + 0.02 * (match.rally_high - match.rally_low)
+    zone_high = match.rally_low + 0.40 * (match.rally_high - match.rally_low)
+    fig.add_hrect(
+        y0=zone_low,
+        y1=zone_high,
+        fillcolor="rgba(59, 130, 246, 0.08)",
+        layer="below",
+        line_width=0,
     )
 
     # Highlight rally box
@@ -474,6 +513,9 @@ def main() -> None:
         min_gain_pct = st.number_input("Min Rally Gain % (> value)", value=15.0, min_value=1.0, max_value=500.0, step=1.0)
         max_last_wick_pct = st.slider("Max Last Candle Wick % (Discard > %)", min_value=10, max_value=90, value=60, step=5)
         min_post_candles = st.number_input("Min Candles After Rally (Contained)", value=10, min_value=1, max_value=100, step=1)
+        bottom_lookback = st.number_input("Bottom Lookback Candles", value=10, min_value=3, max_value=50, step=1)
+        min_price_zone_pct = st.slider("Min Current Price Zone (% of Rally)", min_value=0, max_value=30, value=2, step=1)
+        max_price_zone_pct = st.slider("Max Current Price Zone (% of Rally)", min_value=10, max_value=80, value=40, step=5)
 
         run_scan = st.button("Run Screener", type="primary", use_container_width=True)
 
@@ -513,6 +555,9 @@ def main() -> None:
                 min_gain_pct=float(min_gain_pct),
                 max_last_candle_wick_pct=float(max_last_wick_pct),
                 min_post_rally_candles=int(min_post_candles),
+                bottom_lookback=int(bottom_lookback),
+                min_price_zone_pct=float(min_price_zone_pct),
+                max_price_zone_pct=float(max_price_zone_pct),
             )
             return sym, exch, tf, df, res
 
@@ -551,6 +596,7 @@ def main() -> None:
             "Body %": m.rally_body_pct,
             "Last Wick %": m.last_candle_wick_pct,
             "Post-Rally Candles": m.post_rally_candles,
+            "Price Zone %": m.price_pos_pct,
             "Rally Low": m.rally_low,
             "Rally High": m.rally_high,
         }
