@@ -203,8 +203,6 @@ class Settings:
     impulse_min_bars: int = 5        # ...within 5 to 40 candles before it
     impulse_max_bars: int = 40
     max_ext_pct: float = 15.0        # max close above the previous high
-    max_rally_bars: int = 240        # how far before the breakout the base may be
-    rally_end_retrace_pct: float = 50.0  # this pullback marks the rally as finished
     min_daily_run: int = 3           # consecutive higher daily closes
     base_zone_pct: float = 10.0      # current price in bottom X% of rally range
     min_touches: int = 3             # includes the rally high
@@ -254,17 +252,37 @@ def find_breakouts(highs, lows, closes, s: Settings) -> List[Tuple[int, int]]:
     return sorted(found.items(), reverse=True)
 
 
-def longest_daily_run(df: pd.DataFrame, start: int, end: int) -> int:
-    """Longest run of UTC days, inside the rally, each closing above the day before."""
-    daily = df.set_index("open_time")["close"].resample("1D").last().dropna()
-    up = daily.diff() > 0
-    first = df["open_time"].iloc[start].floor("D")
-    last = df["open_time"].iloc[end].floor("D")
-    best = cur = 0
-    for flag in up.loc[first:last]:
-        cur = cur + 1 if flag else 0
-        best = max(best, cur)
-    return best
+def daily_rally(df: pd.DataFrame, b: int, min_days: int) -> Optional[Tuple[int, int, int]]:
+    """Run of rising daily closes containing the breakout: (first candle, last candle of
+    the run, last candle of the day that ended it). None if too short or still running."""
+    days = df["open_time"].dt.floor("D")
+    daily = df.groupby(days)["close"].last()
+    up = (daily.diff() > 0).to_numpy()
+    i = daily.index.get_loc(days.iloc[b])
+    if not up[i]:
+        return None
+    first = last = i
+    while first > 0 and up[first - 1]:
+        first -= 1
+    while last + 1 < len(up) and up[last + 1]:
+        last += 1
+    if last - first + 1 < min_days or last + 1 >= len(up):
+        return None
+    start = int(np.flatnonzero(days == daily.index[first])[0])
+    end = int(np.flatnonzero(days == daily.index[last])[-1])
+    after = int(np.flatnonzero(days == daily.index[last + 1])[-1])
+    return start, end, after
+
+
+def has_second_touch(highs, closes, peak: int, stop: int, s: Settings) -> bool:
+    """Did a falling line from the high get its second touch before candle `stop`?"""
+    k = s.pivot_bars
+    for j in range(peak + s.touch_spacing, stop - k):
+        if highs[j] >= highs[j - k:j + k + 1].max() and highs[j] < highs[peak]:
+            line = highs[peak] + (highs[j] - highs[peak]) / (j - peak) * np.arange(j - peak + 1)
+            if np.all(closes[peak + 1:j + 1] <= line[1:] * (1 + s.touch_tol_pct / 100)):
+                return True
+    return False
 
 
 def find_trendline(highs, closes, peak: int, s: Settings) -> Optional[Tuple[float, List[int]]]:
@@ -305,34 +323,37 @@ def detect(df: pd.DataFrame, symbol: str, exchange: str, s: Settings,
 
     for b, p in find_breakouts(highs, lows, closes, s):
         level = closes[p]
-        start = max(p + 1, b - s.max_rally_bars)
-        base = start + int(np.argmin(lows[start:b + 1]))
+        rally = daily_rally(df, b, s.min_daily_run)
+        if rally is None:
+            continue
+        start, end, after_end = rally
+        base = start + int(np.argmin(lows[start:end + 1]))
         low = lows[base]
+        peak = base + int(np.argmax(highs[base:after_end + 1]))
 
-        # Follow the rally until the first deep pullback
-        peak = base + int(np.argmax(highs[base:b + 1]))
-        ended = False
-        for i in range(b, n):
-            if highs[i] > highs[peak]:
-                peak = i
-            elif closes[i] < highs[peak] - (highs[peak] - low) * s.rally_end_retrace_pct / 100:
-                ended = True
+        # A close above the high BEFORE the 2nd touch moves the high; after it, discard
+        failed = False
+        while True:
+            above = np.flatnonzero(closes[peak + 1:] > highs[peak])
+            if above.size == 0:
                 break
-        if not ended:
+            i = peak + 1 + int(above[0])
+            if has_second_touch(highs, closes, peak, i, s):
+                failed = True
+                break
+            peak = i
+        if failed:
             continue
         high = highs[peak]
 
         if (closes[b:].max() / level - 1) * 100 > s.max_ext_pct:
             continue
-        after = closes[peak + 1:]
-        if np.any(after > high) or np.any(after < low):
+        if np.any(closes[peak + 1:] < low):
             continue
         position = (live_price - low) / (high - low) * 100
         if not 0 <= position <= s.base_zone_pct:
             continue
-        run = longest_daily_run(df, base, peak)
-        if run < s.min_daily_run:
-            continue
+        run = len(df["open_time"].iloc[start:end + 1].dt.floor("D").unique())
         line = find_trendline(highs, closes, peak, s)
         if line is None:
             continue
@@ -378,8 +399,6 @@ def main() -> None:
             min_high_age=int(st.number_input("Min age of previous high (candles)", 50, 1000, d.min_high_age)),
             impulse_gain_pct=st.number_input("Gain into previous high (%)", 5.0, 100.0, d.impulse_gain_pct),
             max_ext_pct=st.number_input("Max close above previous high (%)", 1.0, 50.0, d.max_ext_pct),
-            max_rally_bars=int(st.number_input("Max candles from rally low to breakout", 72, 1000, d.max_rally_bars)),
-            rally_end_retrace_pct=st.slider("Pullback that ends the rally (%)", 25.0, 80.0, d.rally_end_retrace_pct),
             min_daily_run=int(st.number_input("Consecutive rising daily closes", 1, 10, d.min_daily_run)),
             base_zone_pct=st.slider("Base zone (bottom % of rally)", 5.0, 100.0, d.base_zone_pct, key="zone"),
             min_touches=int(st.number_input("Min trendline touches", 2, 10, d.min_touches)),
