@@ -1,14 +1,14 @@
-# Binance & Bybit Spot USDT — 4H Rally & Descending Wedge Screener (v8)
+# Binance & Bybit Spot USDT — Consecutive Green Rally Screener (v9)
 
-Scans deduplicated Spot USDT pairs across **Binance** and **Bybit** (prioritizing Binance for shared pairs) on **4H (H4) only**.
+Scans deduplicated Spot USDT pairs on **Binance** and **Bybit** (prioritizing Binance for shared pairs) across **8H (`8h`), 1D (`1d`), and 1W (`1w`)**.
 
 ## Rules
-- **Timeframe:** `4h` only.
-- **Initial Rally (Low-to-High):** Minimum 10 H4 candles, ≥ 25% low-to-high move, ≥ 60% body ratio, and **≤ 30% wicks** (pairs/rallies with > 30% wicks are discarded).
-- **Trendlines:**
-  - **1st Trendline:** Anchored at the **high** of the initial rally.
-  - **2nd Trendline:** Anchored at the **close** of the last bullish candle in the initial rally.
-- **2-Wave Bottoming & Wedge:** ≥ 70% 1st retracement, 2nd rally without closing above 1st peak high, ≥ 90% 2nd retracement, ≥ 50 4H candles inside the wedge, ≤ 2 consecutive closes below horizontal baseline, ≥ 3 touches spaced by ≥ 10 candles.
+1. **Consecutive Green Candles:** At least **3** consecutive candles closed green (`close > open`).
+2. **Body Share:** From the **low of the 1st candle** to the **high of the last candle**, at least **70%** must be body.
+3. **Gain:** Gain from 1st candle low to last candle high must be **> 15%**.
+4. **Last Candle Wick Filter:** If the last (highest-high) candle's wicks exceed **60%** of its own high-low range, the pair is discarded.
+5. **Post-Rally Containment:** After the initial rally stops, if **any** subsequent candle closes **above** the rally high or **below** the rally low, the pair is discarded.
+6. **Minimum Consolidation:** Shortlists only pairs where **≥ 10 candles** have formed after the rally stopped.
 
 ## Run Locally
 ```bash
