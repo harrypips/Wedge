@@ -1,0 +1,10 @@
+name: Get ID
+on: workflow_dispatch
+jobs:
+  id:
+    runs-on: ubuntu-latest
+    steps:
+      - run: |
+          curl -s https://api.telegram.org/bot9223332530:AAGqioJcSPbbozQyeZzjpmBeUYcjpi3vi-c/getMe
+          echo
+          curl -s https://api.telegram.org/bot9223332530:AAGqioJcSPbbozQyeZzjpmBeUYcjpi3vi-c/getUpdates

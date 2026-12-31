@@ -66,7 +66,9 @@ def scan() -> str:
 
 def main() -> None:
     chat_id = find_chat_id()
-    telegram("sendMessage", chat_id=chat_id, text="Screener started.")
+    once = os.environ.get("RUN_ONCE") == "1"  # used by GitHub Actions
+    if not once:
+        telegram("sendMessage", chat_id=chat_id, text="Screener started.")
     while True:
         try:
             text = scan()
@@ -76,6 +78,10 @@ def main() -> None:
                 text = text[cut:].lstrip("\n")
         except Exception as exc:
             print("Scan failed:", exc)
+            if once:
+                raise SystemExit(1)
+        if once:
+            return
         # Sleep to 1 minute after the next 4-hour candle close (UTC)
         step = EVERY_HOURS * 3600
         time.sleep(step - time.time() % step + 60)
