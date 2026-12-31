@@ -1,19 +1,15 @@
-# Binance & Bybit Spot USDT — BOS, Rally & Trendline Screener (v14)
-
-Scans deduplicated Spot USDT pairs on **Binance** and **Bybit** (prioritizing Binance for shared pairs) across **1H (`1h`), 2H (`2h`), 4H (`4h`), and 1D (`1d`)**.
+# H1 Breakout → Retrace-to-Base Screener (Binance & Bybit Spot USDT)
 
 ## Rules
-1. **Break of Structure (BOS — Close Only):** Candle must **close above** the **highest close** of the prior **200 candles**.
-2. **Max Extension Above Previous High (Close-to-Close):** After breaking the previous high, the rally's closes must **not exceed +15%** above that previous high close.
-3. **Initial Rally:**
-   - **Min gain:** `20%`
-   - **Min candles:** `40`
-   - **Max candles:** `100`
-   - **Consecutive green candles:** At least **3** consecutive green candles (`close > open`) within the initial rally.
-4. **Declining Trendline from Rally High:** Starts at the rally high, **≥ 3 touches**, **≥ 20 candles** between touches.
-5. **Post-BOS History & Proximity:** **≥ 300 candles** formed since BOS, with current price within **±10%** of the initial rally range.
+1. **Previous high:** an H1 swing high (close) reached by a gain of at least 15% within the 5–40 candles before it.
+2. **Breakout:** first H1 close above it, at least 200 candles later.
+3. **Extension:** no close more than 15% above the previous high.
+4. **Rally:** low to high includes 3 consecutive daily closes, each above the day before (UTC). A 50% pullback ends the rally.
+5. **Retrace:** after the rally high, no close above the rally high or below the rally low.
+6. **Trendline:** falling from the rally high, 3+ touches (the high counts), 15+ candles apart, 1% tolerance.
+7. **Current price:** in the bottom 10% of the rally range.
 
-## Run Locally
+## Run
 ```bash
 pip install -r requirements.txt
 streamlit run app.py
