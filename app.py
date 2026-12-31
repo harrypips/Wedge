@@ -355,6 +355,7 @@ def detect_bos_rally_range_match(
     min_tl_touches: int = 3,
     min_touch_spacing: int = 20,
     touch_tol_pct: float = 0.03,
+    max_post_bos_ext_pct: float = 15.0,
 ) -> Optional[BosRallyMatch]:
     """
     BOS + Rally + Range Retest Screener (no consecutive green-candle requirement):
@@ -383,9 +384,10 @@ def detect_bos_rally_range_match(
     max_bos_idx = n - 1 - min_candles_after_bos
     for bos_idx in range(max_bos_idx, bos_lookback - 1, -1):
         win_start = bos_idx - bos_lookback
-        prev_high_rel = int(np.argmax(highs[win_start:bos_idx]))
+        # Rule 1 (v13): Confirm BOS using CLOSE of candles instead of highs
+        prev_high_rel = int(np.argmax(closes[win_start:bos_idx]))
         prev_high_idx = win_start + prev_high_rel
-        prev_high_val = float(highs[prev_high_idx])
+        prev_high_val = float(closes[prev_high_idx])
 
         bos_close = float(closes[bos_idx])
         if bos_close <= prev_high_val:
@@ -402,6 +404,12 @@ def detect_bos_rally_range_match(
         high_seg = highs[bos_idx:post_end]
         rally_peak_idx = bos_idx + int(np.argmax(high_seg))
         rally_high = float(highs[rally_peak_idx])
+
+        # Rule 2 (v13): Rally must NOT make more than 15% above previous high (measured from CLOSE of candles)
+        max_close_after_prev = float(np.max(closes[bos_idx:post_end]))
+        post_bos_ext_pct = ((max_close_after_prev - prev_high_val) / max(prev_high_val, 1e-12)) * 100.0
+        if post_bos_ext_pct > max_post_bos_ext_pct:
+            continue
 
         rally_candles = rally_peak_idx - rally_low_idx + 1
         if rally_candles < min_rally_candles or rally_candles > max_rally_candles:
@@ -554,7 +562,7 @@ def main() -> None:
     st.title("Binance & Bybit Spot USDT — BOS & Rally Range Screener")
     st.caption(
         "Scans deduplicated Spot USDT pairs on **Binance** and **Bybit** across **1H, 2H, 4H, and 1D**. "
-        "No consecutive green-candle rule: looks for a **close above the previous 200-candle high (BOS)**, "
+        "No consecutive green-candle rule: looks for a **close above the previous 200-candle highest close (BOS)**, max **15% extension above that close**, "
         "**≥300 candles formed** since BOS, and current price **within 10%** of the initial rally range."
     )
 
@@ -567,7 +575,8 @@ def main() -> None:
 
         st.divider()
         st.header("BOS & Rally Rules")
-        bos_lookback = st.number_input("Previous High Lookback (BOS)", value=200, min_value=20, max_value=500, step=10)
+        bos_lookback = st.number_input("Previous Close High Lookback (BOS)", value=200, min_value=20, max_value=500, step=10)
+        max_post_bos_ext_pct = st.slider("Max Rally Extension Above Prev High (Close %)", min_value=1.0, max_value=50.0, value=15.0, step=1.0)
         min_candles_after_bos = st.number_input("Min Candles Formed Since BOS", value=300, min_value=10, max_value=1000, step=25)
         range_proximity_pct = st.slider("Range Proximity Band (%)", min_value=0.0, max_value=50.0, value=10.0, step=1.0)
         min_rally_gain_pct = st.number_input("Min Initial Rally Gain %", value=20.0, min_value=1.0, max_value=500.0, step=2.5)
@@ -619,6 +628,7 @@ def main() -> None:
                 min_tl_touches=int(min_tl_touches),
                 min_touch_spacing=int(min_touch_spacing),
                 touch_tol_pct=float(touch_tol_pct),
+                max_post_bos_ext_pct=float(max_post_bos_ext_pct),
             )
             return sym, exch, tf, df, res
 
